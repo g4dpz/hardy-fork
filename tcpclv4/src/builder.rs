@@ -1,8 +1,10 @@
 //! [`Tcpclv4Builder`]: the fluent constructor for a [`Tcpclv4`].
 
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::{
+    net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener},
+    sync::Arc,
+};
 
 use tracing::{debug, warn};
 
@@ -87,9 +89,9 @@ impl Tcpclv4Builder {
         self
     }
 
-    /// Idle connections retained per remote address for reuse by later transfers; zero disables pooling.
+    /// Soft cap on the sessions pooled per remote address, active plus idle; zero closes every session after one transfer and dials without limit.
     ///
-    /// Default: 6.
+    /// A busy pool under the cap dials another session, if its address was reached by dialling; a session that finishes a transfer over the cap is closed rather than kept idle. Default: 6.
     pub fn max_idle_connections(mut self, limit: usize) -> Self {
         self.max_idle_connections = limit;
         self
@@ -155,7 +157,6 @@ impl Tcpclv4Builder {
     ///
     /// Returns an [`enum@Error`] when the TLS material fails to load, when a listener socket cannot be bound, or when listeners are combined with an identity-less required-TLS policy; a dial-only plaintext build cannot fail.
     pub fn build(self) -> Result<Tcpclv4> {
-        // Register metric descriptions with the global recorder
         otel_metrics::init();
 
         let tls = self.tls.map(TlsBuilder::build).transpose()?.map(Arc::new);

@@ -1,19 +1,41 @@
-use core::num::NonZeroU64;
-use std::net::SocketAddr;
+use core::{
+    fmt::{self, Debug, Formatter},
+    time::Duration,
+};
+use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
 
+use futures::{SinkExt, StreamExt};
+use hardy_bpa::cla::{ClaAddress, Sink};
+use hardy_bpv7::eid::NodeId;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
-    sync::mpsc::*,
+    spawn,
+    sync::mpsc::channel,
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+use trace_err::*;
+#[cfg(feature = "instrument")]
+use tracing::{Instrument, Span, instrument};
+use tracing::{debug, warn};
+
+use crate::{
+    ContactTimeout, KeepaliveInterval,
+    codec::{
+        Error, Message, MessageCodec, MessageRejectMessage, MessageRejectionReasonCode,
+        SessionInitMessage, SessionTermReasonCode,
+    },
+    connection::{Connection, ConnectionRegistry, Origin},
+    session::Session,
+    tls::Tls,
+    transport::{next_with_timeout, terminate},
+    writer::create_writer,
 };
 
-use super::*;
-
-/// Data needed to handle a connection, without the TaskPool to avoid circular references.
-///
-/// This struct is shared between active (Connector) and passive (Listener) connection handling.
-/// It contains all the configuration and state needed to negotiate and run a TCPCLv4 session,
-/// but excludes the TaskPool to prevent Arc cycles when spawning tasks.
+/// Shared by the dialling and accepting sides. It holds no
+/// [`TaskPool`](hardy_async::TaskPool), which would make an `Arc` cycle when
+/// spawning tasks.
 #[derive(Clone)]
 pub struct ConnectionContext {
     pub contact_timeout: ContactTimeout,
@@ -21,15 +43,15 @@ pub struct ConnectionContext {
     pub segment_mru: NonZeroU64,
     pub transfer_mru: NonZeroU64,
     pub node_ids: Arc<[NodeId]>,
-    pub sink: Arc<dyn hardy_bpa::cla::Sink>,
-    pub registry: Arc<connection::ConnectionRegistry>,
-    pub tls: Option<Arc<tls::Tls>>,
-    pub session_cancel_token: tokio_util::sync::CancellationToken,
-    pub task_cancel_token: hardy_async::CancellationToken,
+    pub sink: Arc<dyn Sink>,
+    pub registry: Arc<ConnectionRegistry>,
+    pub tls: Option<Arc<Tls>>,
+    pub session_cancel_token: CancellationToken,
+    pub task_cancel_token: CancellationToken,
 }
 
-impl std::fmt::Debug for ConnectionContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for ConnectionContext {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectionContext")
             .field("contact_timeout", &self.contact_timeout)
             .field("keepalive_interval", &self.keepalive_interval)
@@ -42,9 +64,8 @@ impl std::fmt::Debug for ConnectionContext {
 }
 
 impl ConnectionContext {
-    /// Returns the contact timeout as a Duration.
-    pub fn contact_timeout_duration(&self) -> tokio::time::Duration {
-        tokio::time::Duration::from_secs(u64::from(self.contact_timeout.get()))
+    pub fn contact_timeout_duration(&self) -> Duration {
+        Duration::from_secs(u64::from(self.contact_timeout.get()))
     }
 
     // The CAN_TLS flag must be honest per role (RFC 9174 Section 4.2:
@@ -65,26 +86,23 @@ impl ConnectionContext {
         Self::contact_header(self.tls.as_ref().is_some_and(|tls| tls.has_identity()))
     }
 
-    /// Get the first configured node ID.
     pub fn first_node_id(&self) -> Option<NodeId> {
         self.node_ids.first().cloned()
     }
 
-    /// Convert a keepalive interval (in seconds) to an Option<Duration>.
-    /// Returns None if the interval is 0 (keepalive disabled).
-    pub fn keepalive_as_duration(interval_secs: u16) -> Option<tokio::time::Duration> {
+    /// `None` for an interval of 0, which disables keepalives.
+    pub fn keepalive_as_duration(interval_secs: u16) -> Option<Duration> {
         if interval_secs != 0 {
-            Some(tokio::time::Duration::from_secs(interval_secs as u64))
+            Some(Duration::from_secs(interval_secs as u64))
         } else {
             None
         }
     }
 
-    /// Handle a new incoming contact (passive/server side).
     #[cfg_attr(feature = "instrument", instrument(skip(self)))]
     pub async fn new_contact(self, mut stream: TcpStream, remote_addr: SocketAddr) {
-        // Disable Nagle's algorithm to ensure timely delivery of small messages
-        // like XFER_ACK, KEEPALIVE, and SESS_TERM
+        // Small messages (XFER_ACK, KEEPALIVE, SESS_TERM) must not wait on
+        // Nagle's algorithm.
         stream
             .set_nodelay(true)
             .inspect_err(|e| debug!("Failed to set TCP_NODELAY: {e}"))
@@ -94,9 +112,8 @@ impl ConnectionContext {
             .local_addr()
             .trace_expect("Failed to get socket local address");
 
-        // Receive contact header
         let mut buffer = [0u8; 6];
-        match tokio::time::timeout(
+        match timeout(
             self.contact_timeout_duration(),
             stream.read_exact(&mut buffer),
         )
@@ -113,7 +130,6 @@ impl ConnectionContext {
             }
         }
 
-        // Parse contact header
         if buffer[0..4] != *b"dtn!" {
             debug!(%local_addr, %remote_addr, "Contact header isn't: 'dtn!'");
             return;
@@ -121,7 +137,8 @@ impl ConnectionContext {
 
         debug!(%local_addr, %remote_addr, "Contact header received");
 
-        // Always send our contact header in reply!
+        // Sent before the version check, so a peer on another version still
+        // sees ours.
         if let Err(e) = stream.write_all(&self.accepting_contact_header()).await {
             debug!(%local_addr, %remote_addr, "Failed to send contact header: {e}");
             return;
@@ -130,11 +147,10 @@ impl ConnectionContext {
         if buffer[4] != 4 {
             debug!(%local_addr, %remote_addr, "Unsupported protocol version {}", buffer[4]);
 
-            // Terminate session
-            return transport::terminate(
-                codec::MessageCodec::new_framed(stream),
-                codec::SessionTermReasonCode::VersionMismatch,
-                self.contact_timeout.get(),
+            return terminate(
+                MessageCodec::new_framed(stream),
+                SessionTermReasonCode::VersionMismatch,
+                self.contact_timeout_duration(),
                 &self.task_cancel_token,
             )
             .await;
@@ -153,16 +169,16 @@ impl ConnectionContext {
                     .tls_accept(stream, remote_addr, local_addr, tls_config)
                     .await;
             }
-            // Our accepting header did not advertise TLS, so a peer flag
+            // The accepting header did not advertise TLS, so a peer flag
             // here does not commit the session to it (RFC 9174 Section
-            // 4.2: TLS is used only when both peers set the flag)
+            // 4.2: TLS is used only when both peers set the flag).
             debug!(%local_addr, %remote_addr, "TLS requested by peer, but this listener cannot serve TLS (no identity configured)");
         } else if self.tls.as_ref().is_some_and(|tls| tls.is_required()) {
             warn!(%local_addr, %remote_addr, "Peer does not support TLS, but TLS is required by configuration");
-            return transport::terminate(
-                codec::MessageCodec::new_framed(stream),
-                codec::SessionTermReasonCode::ContactFailure,
-                self.contact_timeout.get(),
+            return terminate(
+                MessageCodec::new_framed(stream),
+                SessionTermReasonCode::ContactFailure,
+                self.contact_timeout_duration(),
                 &self.task_cancel_token,
             )
             .await;
@@ -173,12 +189,11 @@ impl ConnectionContext {
             local_addr,
             remote_addr,
             None,
-            codec::MessageCodec::new_framed(stream),
+            MessageCodec::new_framed(stream),
         )
         .await
     }
 
-    /// Handle a new passive session (server side).
     #[cfg_attr(feature = "instrument", instrument(skip(self, transport)))]
     pub async fn new_passive<T>(
         self,
@@ -187,17 +202,16 @@ impl ConnectionContext {
         segment_mtu: Option<usize>,
         mut transport: T,
     ) where
-        T: futures::StreamExt<Item = Result<codec::Message, codec::Error>>
-            + futures::SinkExt<codec::Message, Error = codec::Error>
-            + std::marker::Unpin
+        T: StreamExt<Item = Result<Message, Error>>
+            + SinkExt<Message, Error = Error>
+            + Unpin
             + Send
             + 'static,
     {
-        // Read the SESS_INIT message with timeout
         let peer_init = loop {
-            match transport::next_with_timeout(
+            match next_with_timeout(
                 &mut transport,
-                self.contact_timeout.get(),
+                self.contact_timeout_duration(),
                 &self.task_cancel_token,
             )
             .await
@@ -206,19 +220,17 @@ impl ConnectionContext {
                     debug!(%local_addr, %remote_addr, "Failed to receive SESS_INIT message: {e:?}");
                     return;
                 }
-                Ok(codec::Message::SessionInit(init)) => break init,
+                Ok(Message::SessionInit(init)) => break init,
                 Ok(msg) => {
                     debug!(%local_addr, %remote_addr, "Unexpected message while waiting for SESS_INIT: {msg:?}");
 
-                    // Send a MSG_REJECT/Unexpected message
                     if let Err(e) = transport
-                        .send(codec::Message::Reject(codec::MessageRejectMessage {
-                            reason_code: codec::MessageRejectionReasonCode::Unexpected,
+                        .send(Message::Reject(MessageRejectMessage {
+                            reason_code: MessageRejectionReasonCode::Unexpected,
                             rejected_message: msg.message_type() as u8,
                         }))
                         .await
                     {
-                        // Its all gone wrong
                         debug!(%local_addr, %remote_addr, "Failed to send message: {e:?}");
                         return;
                     }
@@ -240,9 +252,8 @@ impl ConnectionContext {
                 .or_else(|| self.node_ids.first())
         };
 
-        // Send our SESS_INIT message
         if let Err(e) = transport
-            .send(codec::Message::SessionInit(codec::SessionInitMessage {
+            .send(Message::SessionInit(SessionInitMessage {
                 keepalive_interval: self.keepalive_interval.get(),
                 segment_mru: self.segment_mru.get(),
                 transfer_mru: self.transfer_mru.get(),
@@ -255,20 +266,21 @@ impl ConnectionContext {
             return;
         }
 
-        // Negotiated KeepAlive - See RFC9174 Section 5.1.1
+        // RFC 9174 Section 4.7: the negotiated keepalive is the minimum of
+        // the two SESS_INIT values.
         let keepalive_interval = self
             .keepalive_interval
             .negotiate(peer_init.keepalive_interval)
             .get();
 
-        // Check peer init
         for i in &peer_init.session_extensions {
             if i.flags.critical {
-                // We just don't support extensions!
-                return transport::terminate(
+                // No extension is supported, so a critical one ends the
+                // session.
+                return terminate(
                     transport,
-                    codec::SessionTermReasonCode::ContactFailure,
-                    keepalive_interval * 2,
+                    SessionTermReasonCode::ContactFailure,
+                    Duration::from_secs(u64::from(keepalive_interval) * 2),
                     &self.task_cancel_token,
                 )
                 .await;
@@ -277,33 +289,31 @@ impl ConnectionContext {
 
         let (tx, rx) = channel(1);
         let peer_node = peer_init.node_id.clone();
-        let peer_addr = Some(hardy_bpa::cla::ClaAddress::Tcp(remote_addr));
+        let peer_addr = Some(ClaAddress::Tcp(remote_addr));
         let cancel_token = self.session_cancel_token.clone();
         let keepalive_duration = Self::keepalive_as_duration(keepalive_interval);
 
-        // Split the transport into reader and writer halves
-        // This allows the writer task to send keepalives independently of the
-        // session loop, preventing session timeout when dispatch() blocks.
+        // The transport is split so the writer task can send keepalives while
+        // `dispatch()` blocks the session loop.
         let (transport_writer, transport_reader) = transport.split();
 
-        // Create the writer task (handles keepalives independently)
         let (writer_handle, writer_task) =
-            writer::create_writer(transport_writer, keepalive_duration, cancel_token.clone());
+            create_writer(transport_writer, keepalive_duration, cancel_token.clone());
 
-        // Spawn the writer task (not in a TaskPool - the session owns
-        // the writer's lifecycle via WriteCommand::Close and cancel_token)
+        // The writer runs outside the `TaskPool`: the session owns its
+        // lifecycle through `WriteCommand::Close` and the cancellation token.
         let task = async move {
             writer_task.run().await;
         };
         #[cfg(feature = "instrument")]
         let task = {
             let span = tracing::trace_span!(parent: None, "passive_session_writer");
-            span.follows_from(tracing::Span::current());
-            tracing::Instrument::instrument(task, span)
+            span.follows_from(Span::current());
+            Instrument::instrument(task, span)
         };
-        tokio::spawn(task);
+        spawn(task);
 
-        let (session, ingest_rx) = session::Session::new(
+        let (session, ingest_rx) = Session::new(
             transport_reader,
             writer_handle,
             self.sink.clone(),
@@ -316,12 +326,12 @@ impl ConnectionContext {
             cancel_token,
         );
 
-        // Register the client for addr
         self.registry
             .register_session(
                 self.sink.clone(),
-                connection::Connection { tx, local_addr },
+                Connection { tx, local_addr },
                 remote_addr,
+                Origin::Accepted,
                 peer_init.node_id,
             )
             .await;
@@ -332,20 +342,18 @@ impl ConnectionContext {
 
         debug!(%local_addr, %remote_addr, "Session closed");
 
-        // Unregister the session for addr, whatever happens
         self.registry
             .unregister_session(&local_addr, &remote_addr)
             .await
     }
 
-    /// Handle TLS accept (server side).
     #[cfg_attr(feature = "instrument", instrument(skip(self, stream)))]
     async fn tls_accept(
         self,
         stream: TcpStream,
         remote_addr: SocketAddr,
         local_addr: SocketAddr,
-        tls_config: Arc<tls::Tls>,
+        tls_config: Arc<Tls>,
     ) {
         // Guarded by the has_identity() check before tls_accept is called
         let acceptor = tls_config
@@ -366,7 +374,7 @@ impl ConnectionContext {
                     local_addr,
                     remote_addr,
                     None,
-                    codec::MessageCodec::new_framed(tls_stream),
+                    MessageCodec::new_framed(tls_stream),
                 )
                 .await;
             }
@@ -377,7 +385,7 @@ impl ConnectionContext {
     }
 }
 
-// Negotiate the outbound segment MTU: our configured MTU capped by the
+// Negotiate the outbound segment MTU: the configured MTU capped by the
 // peer's advertised segment MRU. The wire-derived u64 is clamped, not
 // truncated: on a 32-bit target `as usize` can truncate a large MRU to 0,
 // turning the sender's segmentation loop into an infinite empty-segment

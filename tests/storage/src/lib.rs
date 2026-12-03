@@ -7,17 +7,13 @@ use hardy_bpa::{
     stream::{SendError, Sender},
 };
 use hardy_bpv7::creation_timestamp::CreationTimestamp;
+use hardy_sqlite_storage::SqliteStorage;
 
 pub mod bundle_suite;
 pub mod fixtures;
 pub mod metadata_suite;
 
-// ---------------------------------------------------------------------------
-// Test sink: collects items into a Vec for assertions.
-// ---------------------------------------------------------------------------
-
-/// A `Sender<T>` implementation that collects items into a `Vec` for
-/// the test suites to assert against.
+/// A `Sender<T>` that collects what it is sent, for the suites to assert on.
 pub struct VecSink<T>(std::sync::Mutex<Vec<T>>);
 
 impl<T> VecSink<T> {
@@ -76,10 +72,6 @@ impl<T: Send + Sync + 'static> Sender<T> for CappedSink<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Backend setup functions
-// ---------------------------------------------------------------------------
-
 pub fn memory_meta_setup() -> ((), Arc<dyn MetadataStorage>) {
     (
         (),
@@ -89,11 +81,7 @@ pub fn memory_meta_setup() -> ((), Arc<dyn MetadataStorage>) {
 
 pub fn sqlite_meta_setup() -> (tempfile::TempDir, Arc<dyn MetadataStorage>) {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(hardy_sqlite_storage::SqliteStorage::new(
-        Some(dir.path().into()),
-        None,
-        true,
-    ));
+    let store = Arc::new(SqliteStorage::new(Some(dir.path().into()), None, true).unwrap());
     (dir, store)
 }
 
@@ -114,14 +102,7 @@ pub fn localdisk_blob_setup() -> (tempfile::TempDir, Arc<dyn BundleStorage>) {
     (dir, store)
 }
 
-// ---------------------------------------------------------------------------
-// PostgreSQL backend setup (feature = "postgres")
-// ---------------------------------------------------------------------------
-//
-// Each call creates a fresh database with a random name so tests are fully
-// isolated and can run in parallel. The returned guard drops the database
-// when the test completes (even on panic).
-
+/// Drops its test database when dropped, even when the test panics.
 #[cfg(feature = "postgres")]
 pub struct PostgresTestGuard {
     maintenance_url: String,
@@ -133,8 +114,8 @@ impl Drop for PostgresTestGuard {
     fn drop(&mut self) {
         let url = self.maintenance_url.clone();
         let db_name = self.db_name.clone();
-        // Spawn a dedicated OS thread + runtime so we can run async cleanup
-        // from a synchronous Drop context (we may be inside a tokio executor).
+        // `drop` is synchronous and may run inside a tokio runtime, so the
+        // async cleanup runs on a thread of its own with its own runtime.
         let _ = std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -209,13 +190,6 @@ pub async fn postgres_meta_setup() -> (PostgresTestGuard, Arc<dyn MetadataStorag
     )
 }
 
-// ---------------------------------------------------------------------------
-// S3-compatible backend setup (feature = "s3")
-// ---------------------------------------------------------------------------
-//
-// Each call uses a unique key prefix so tests are isolated within the bucket
-// and can run in parallel. Credentials are read from the standard AWS env vars.
-
 /// Creates an S3 bundle storage backed by a unique key prefix.
 ///
 /// Reads:
@@ -250,128 +224,92 @@ pub async fn s3_blob_setup() -> ((), Arc<dyn BundleStorage>) {
     ((), store)
 }
 
-// ---------------------------------------------------------------------------
-// Test generation macros
-// ---------------------------------------------------------------------------
-
+/// The `MetadataStorage` suite for one backend. Pass `async` before the
+/// setup path for an async setup function.
 #[macro_export]
 macro_rules! storage_meta_tests {
+    ($mod_name:ident, async $setup:path) => {
+        $crate::storage_meta_tests!(@tests $mod_name, $setup().await);
+    };
     ($mod_name:ident, $setup:path) => {
+        $crate::storage_meta_tests!(@tests $mod_name, $setup());
+    };
+    (@tests $mod_name:ident, $store:expr) => {
         mod $mod_name {
             use super::*;
-
-            macro_rules! meta_test {
-                ($name:ident) => {
-                    #[tokio::test]
-                    async fn $name() {
-                        let (_cleanup, store) = $setup();
-                        storage_tests::metadata_suite::$name(store).await;
-                    }
-                };
-            }
-
-            meta_test!(meta_01_insert_and_get);
-            meta_test!(meta_15_metadata_roundtrip);
-            meta_test!(meta_02_duplicate_insert);
-            meta_test!(meta_03_update_status);
-            meta_test!(meta_04_tombstone);
-            meta_test!(meta_06_poll_waiting_fifo);
-            meta_test!(meta_07_poll_expiry);
-            meta_test!(meta_08_poll_pending_limit);
-            meta_test!(meta_09_poll_pending_exact_match);
-            meta_test!(meta_10_poll_adu_fragments);
-            meta_test!(meta_11_reset_peer_queue);
-            meta_test!(meta_14_poll_service_waiting);
-            meta_test!(meta_16_reset_service_queue);
-            meta_test!(meta_12_recovery);
-            meta_test!(meta_13_remove_unconfirmed);
+            $crate::storage_meta_tests!(@test $store,
+                meta_01_insert_and_get, meta_15_metadata_roundtrip, meta_02_duplicate_insert,
+                meta_03_update_status, meta_04_tombstone, meta_06_poll_waiting_fifo,
+                meta_07_poll_expiry, meta_08_poll_pending_limit, meta_09_poll_pending_exact_match,
+                meta_10_poll_adu_fragments, meta_11_reset_peer_queue, meta_14_poll_service_waiting,
+                meta_16_reset_service_queue, meta_17_unknown_scheme_eids_roundtrip);
         }
+    };
+    (@test $store:expr, $($name:ident),+) => {
+        $(
+            #[tokio::test]
+            async fn $name() {
+                let (_cleanup, store) = $store;
+                $crate::metadata_suite::$name(store).await;
+            }
+        )+
     };
 }
 
+/// The `BundleStorage` suite for one backend, as [`storage_meta_tests!`]
+/// is for metadata.
 #[macro_export]
 macro_rules! storage_blob_tests {
+    ($mod_name:ident, async $setup:path) => {
+        $crate::storage_blob_tests!(@tests $mod_name, $setup().await);
+    };
     ($mod_name:ident, $setup:path) => {
+        $crate::storage_blob_tests!(@tests $mod_name, $setup());
+    };
+    (@tests $mod_name:ident, $store:expr) => {
         mod $mod_name {
             use super::*;
-
-            macro_rules! blob_test {
-                ($name:ident) => {
-                    #[tokio::test]
-                    async fn $name() {
-                        let (_cleanup, store) = $setup();
-                        storage_tests::bundle_suite::$name(store).await;
-                    }
-                };
-            }
-
-            blob_test!(blob_01_save_and_load);
-            blob_test!(blob_02_delete);
-            blob_test!(blob_03_missing_load);
-            blob_test!(blob_04_recovery_scan);
-            blob_test!(blob_05_repeatable_load);
+            $crate::storage_blob_tests!(@test $store,
+                blob_01_save_and_load, blob_02_delete, blob_03_missing_load,
+                blob_04_recovery_scan, blob_05_repeatable_load);
         }
+    };
+    (@test $store:expr, $($name:ident),+) => {
+        $(
+            #[tokio::test]
+            async fn $name() {
+                let (_cleanup, store) = $store;
+                $crate::bundle_suite::$name(store).await;
+            }
+        )+
     };
 }
 
-/// Like [`storage_meta_tests!`] but for async setup functions (e.g. postgres).
+/// The recovery protocol's tests (META-05, META-12, META-13), for a
+/// persistent backend: a memory backend treats recovery as a no-op, so they
+/// could never fail against one. Pass `async` for an async setup function.
 #[macro_export]
-macro_rules! storage_meta_tests_async {
+macro_rules! storage_recovery_tests {
+    ($mod_name:ident, async $setup:path) => {
+        $crate::storage_recovery_tests!(@tests $mod_name, $setup().await);
+    };
     ($mod_name:ident, $setup:path) => {
+        $crate::storage_recovery_tests!(@tests $mod_name, $setup());
+    };
+    (@tests $mod_name:ident, $store:expr) => {
         mod $mod_name {
             use super::*;
-
-            macro_rules! meta_test {
-                ($name:ident) => {
-                    #[tokio::test]
-                    async fn $name() {
-                        let (_cleanup, store) = $setup().await;
-                        storage_tests::metadata_suite::$name(store).await;
-                    }
-                };
-            }
-
-            meta_test!(meta_01_insert_and_get);
-            meta_test!(meta_15_metadata_roundtrip);
-            meta_test!(meta_02_duplicate_insert);
-            meta_test!(meta_03_update_status);
-            meta_test!(meta_04_tombstone);
-            meta_test!(meta_06_poll_waiting_fifo);
-            meta_test!(meta_07_poll_expiry);
-            meta_test!(meta_08_poll_pending_limit);
-            meta_test!(meta_09_poll_pending_exact_match);
-            meta_test!(meta_10_poll_adu_fragments);
-            meta_test!(meta_11_reset_peer_queue);
-            meta_test!(meta_14_poll_service_waiting);
-            meta_test!(meta_16_reset_service_queue);
-            meta_test!(meta_12_recovery);
-            meta_test!(meta_13_remove_unconfirmed);
+            $crate::storage_recovery_tests!(@test $store,
+                meta_05_confirm_exists, meta_12_recovery, meta_13_remove_unconfirmed);
         }
     };
-}
-
-/// Like [`storage_blob_tests!`] but for async setup functions (e.g. s3).
-#[macro_export]
-macro_rules! storage_blob_tests_async {
-    ($mod_name:ident, $setup:path) => {
-        mod $mod_name {
-            use super::*;
-
-            macro_rules! blob_test {
-                ($name:ident) => {
-                    #[tokio::test]
-                    async fn $name() {
-                        let (_cleanup, store) = $setup().await;
-                        storage_tests::bundle_suite::$name(store).await;
-                    }
-                };
+    (@test $store:expr, $($name:ident),+) => {
+        $(
+            #[tokio::test]
+            async fn $name() {
+                let (_cleanup, store) = $store;
+                $crate::metadata_suite::$name(store).await;
             }
-
-            blob_test!(blob_01_save_and_load);
-            blob_test!(blob_02_delete);
-            blob_test!(blob_03_missing_load);
-            blob_test!(blob_04_recovery_scan);
-            blob_test!(blob_05_repeatable_load);
-        }
+        )+
     };
 }

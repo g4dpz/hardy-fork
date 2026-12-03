@@ -2175,7 +2175,6 @@ dependencies = [
  "sqlx",
  "thiserror",
  "time",
- "trace-err",
  "tracing",
 ]
 
@@ -2223,7 +2222,6 @@ dependencies = [
  "directories",
  "hardy-bpa",
  "hardy-bpv7",
- "hardy-cbor",
  "regex",
  "rusqlite",
  "serde",
@@ -2283,6 +2281,7 @@ dependencies = [
  "directories",
  "hardy-async",
  "hardy-bpa",
+ "hardy-bpv7",
  "hardy-otel",
  "hardy-proto",
  "hardy-tcpclv4",
