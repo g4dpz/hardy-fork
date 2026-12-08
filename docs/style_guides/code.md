@@ -72,7 +72,11 @@ There is no `[workspace.lints]` table; lint levels are Clippy's defaults under `
 
 **Check.** `cargo clippy --locked --all-targets --all-features -- -D warnings`
 
-### C10 MUST NOT add per-crate lint configuration without discussing it first
+### C10 MUST NOT set lint levels for one crate
+
+Project rule: every crate builds at the same levels, so code that passes in one crate passes in any other. No crate root carries `#![warn]`, `#![deny]`, `#![forbid]`, `#![allow]` or `#![expect]`, and no crate manifest has a `[lints]` table; a lint that does not apply is suppressed on its item (C9). A change of level is made for the whole workspace, in a `[workspace.lints]` table every crate inherits.
+
+**Check.** `git ls-files '*/src/lib.rs' '*/src/main.rs' | xargs grep -nE '^#!\[(warn|deny|forbid|allow|expect)\('` and `git ls-files '*/Cargo.toml' | xargs grep -n '^\[lints'` print nothing for the files you changed.
 
 ## Naming
 
@@ -131,6 +135,16 @@ A value whose kind Rust or a dependency already names takes that name, never a p
 **Don't.** `let parsed_guess = …`, `let lines_vec = …`, `let tmp = read_lines()`, `let recv_fut = rx.recv()`, `let receiving = rx.recv()`, `let removal = RemoveOnDrop::new(&path)`
 
 **Check.** `git ls-files '*.rs' | xargs grep -nE '\blet (mut )?([a-z_]+_(vec|str|string|arr|opt|flag|fut|future|guard)|tmp|temp|my_[a-z]+)\b'` prints nothing for the files you changed.
+
+### C73 MUST name a binding for what the value is, never for the operation that produced it or the role it plays
+
+Project rule, refining C64. `parsed`, `decoded`, `forwarded`, `written` name a value by its provenance, the verb that made it, and `watched`, `verified`, `claimed` by its role in the scenario; both leave the thing itself unnamed, and the reader supplies it. Rust has a place for each of those facts already: provenance is the call on the right of the `=` and the shadowing that keeps the noun as the value changes form (`let guess: u32 = guess.trim().parse()`, Book ch. 2), the type names what it is (`let parsed: Parsed`), and the role is the parameter the value is passed to. So the binding is the noun, as std's own bindings are (`path`, `buf`, `src`, `dst`, `len`): `let bundle = parse(bytes)?`, `let path = PathBuf::from(…)` beside `let sibling = …`. A qualifier is a noun that tells two values of one kind apart (`src`/`dst`, `inner`/`outer`), not the verb that made one of them. The assertion pair `expected` and `actual` stays, as std's docs write it.
+
+**Do.** `let path = PathBuf::from("/tmp/watched/config.toml");`, `let bundle = parse(bytes)?;`, `let (mut bundle, mut buffer) = (…)` where a later `bundle` shadows the first
+
+**Don't.** `let watched = PathBuf::from(…);`, `let decoded = parse(bytes)?;`, `let forwarded = cla.take();`, a parameter `watch_file: &Path` for a `path`
+
+**Check.** `git diff --name-only HEAD -- '*.rs' | xargs -r grep -nE '\blet (mut )?[a-z_]*[a-z](ed|en)\s*(:|=)' | grep -vE '\b(expected)\b'` prints only shadowings and type-named values for the files you changed.
 
 ### C65 MUST NOT prefix a field or a variant with the name of its enclosing type
 
@@ -430,6 +444,20 @@ Measured over std's own comments, three in four are one sentence. It opens with 
 
 **Don't.** `// X holds, so Y` as the shape of every comment in a file, `// the function below must be called first`
 
+### C74 MUST write prose in the words std, the owning crate or the RFC uses for the thing, with no metaphor, idiom or coinage
+
+Project rule, the prose counterpart of C13 and C67. A comment, a doc, a log message or a design sentence names each thing with the word the reader can look up: std's for a Rust value (`buffer`, `slice`, `queue`, `front`, `guard`, `mutex`), the owning crate's for its own concept (tokio's `task`, `waker`, `read half`; chumsky's `parser`, `span`), the RFC's for a protocol object (`bundle`, `block`, `contact`, `transfer`). Where a crate coins a term for a concept none of them names, the crate docs define it once where it is introduced, and after that it is used like an identifier, never varied. Plain English carries the rest: a thing is `granted`, `released`, `closed` or `pending`, not given room, handed back, gone for good or somewhere to go. A metaphor or an idiom passes every other rule and names nothing a reader can check.
+
+The violations come in one pattern: a comment written in the register of a design document. Its marks are a fact followed by its justification in the same sentence (`…, so that …`, `…, which is how …`), a mechanism described by a metaphor (room, lends, the head of the line), a value named by its role or given intentions (a layer that learns, a caller that has gone off, whoever moves it), and three clauses joined by semicolons. std's comment is one plain declarative sentence per fact, in the type's words. The reason, where a reader would ask for it, is a second sentence (C70); the argument for the design belongs in the design doc.
+
+**Why.** A reviewer reads a comment in place of the code and trusts it; a word that names nothing in std, the crate or the RFC cannot be checked against anything, and each reader expands it differently.
+
+**Do.** `// The permit releases the buffer when it is dropped.`, `// Reservations are granted in the order they were first polled.`, `// A closed link grants no more reservations.`, `/// Transmit and receive traits for the frame layers under Hardy's convergence layers.`
+
+**Don't.** `// Dropping a permit returns its room.`, `// wakes the head of the line`, `// a link that has closed for good`, `// so a packed PDU always has somewhere to go`, `// nothing is copied on the way down`, `// an async fn in all but name`, `/// Traits for the transmit and receive halves of a frame layer, so that the frame layers under Hardy's convergence layers stack on one another.`, `/// Closing is not an error: a closed layer grants no more reservations, and its user learns of the closure from the receive stream ending or from its own shutdown.`
+
+**Check.** `git diff --name-only HEAD -- '*.rs' '*.md' | xargs -r grep -nE '\b(for good|somewhere to go|on the way (down|up)|gone off|in all but name|under the hood|out of turn|boils down|the head of the line)\b'` prints nothing for the files you changed; the list is the idioms found so far, and the rule is the reading. `git diff --name-only HEAD -- '*.rs' | xargs -r awk '/^[[:space:]]*\/\/[\/!][^\/]/ && !prev {print FILENAME":"FNR": "$0} {prev = /^[[:space:]]*\/\/[\/!]/}' | grep -E 'so that|, which '` prints nothing: the first line of a doc comment carries no purpose clause.
+
 ### C57 SHOULD move a comment longer than three lines to the item's rustdoc or the design doc, and leave a one-line pointer
 
 Project rule: rustdoc is checked by `cargo doc`; a `//` block is checked by nobody.
@@ -524,7 +552,7 @@ Placement, synchronisation, and assertions: the [test style guide](tests.md). Th
 
 ## Checklist
 
-- [ ] Do `cargo fmt --check` and Clippy under `-D warnings` pass, with every suppression an `#[expect(lint, reason = "…")]` on one item? (C8, C9)
+- [ ] Do `cargo fmt --check` and Clippy under `-D warnings` pass, with every suppression an `#[expect(lint, reason = "…")]` on one item and no lint level set for a whole crate? (C8, C9, C10)
 - [ ] Is every name a word from `std`, the RFCs, or this crate, with no noise-word type, vague-verb function, type-prefixed field, or type-named variable? (C13, C61, C62, C64, C65)
 - [ ] Is every named local closure a predicate the function applies more than once? (C71)
 - [ ] Are `use` statements in three ordered blocks, one nested `use` per crate, none inside a function, and every glob one of the four allowed? (C14, C15, C16, C18)
@@ -533,5 +561,6 @@ Placement, synchronisation, and assertions: the [test style guide](tests.md). Th
 - [ ] Are errors `thiserror` enums with a lowercase `#[error]` message and a doc line per variant, and does no parser `panic!` on wire input? (C25, C30)
 - [ ] Is every `u64` read from the wire compared in `u64` and converted with `try_from`, never `as usize`? (C31)
 - [ ] Does every comment say something the code cannot, as a sentence about the present code, with `// SAFETY:` above each `unsafe` and each `TODO` naming its tracker? (C38, C54, C55, C57, C58, C67, C70)
+- [ ] Is every word in a comment std's, the owning crate's or the RFC's, with the crate's own terms defined where they are introduced and no metaphor or idiom? (C67, C74)
 - [ ] Is every MAC check constant-time, randomness from `SysRng`, key material in `Zeroizing`, and no secret in `Display`, `Debug`, or a log? (C44, C45, C46, C49)
 - [ ] For every test touched, has the [test style guide](tests.md) checklist been run?

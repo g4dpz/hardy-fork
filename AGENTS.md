@@ -62,6 +62,7 @@ The rule text lives only in its guide; this is an index.
 - **C61** MUST NOT name a type with a noise word; name it for what it is or what it adds
 - **C62** MUST NOT name a function with a vague verb; name it for its effect or its result
 - **C64** MUST NOT name a variable for its type or with a vague word; name it for its meaning
+- **C73** MUST name a binding with the noun it holds, never with a bare adjective or participle
 - **C65** MUST NOT prefix a field or a variant with the name of its enclosing type
 - **C67** MUST NOT rename a Rust concept; call it, and what happens to it, what the Reference and the Book call it
 - **C22** MUST set an item's visibility at its own definition, never indirectly through re-exports
@@ -74,6 +75,9 @@ The rule text lives only in its guide; this is an index.
 - **C45** MUST NOT draw cryptographic randomness from anything but the OS-backed RNG
 - **C55** MUST write a comment as `//` lines in the present tense, without first person, lead-ins, block comments, banners, or end markers
 - **C70** SHOULD shape a comment as std does: one sentence that opens with its subject or its condition
+- **C74** MUST write prose in the words std, the owning crate or the RFC uses for the thing, with no metaphor, idiom or coinage
+- **RD22** MUST open a summary with the item's noun or a third-person verb, never with an interrogative
+- **RD23** MUST state in a summary only what the signature cannot, and omit the summary when that is nothing
 - **C54** MUST write `// SAFETY:` immediately above every `unsafe` block or `unsafe impl`, stating why its invariants hold
 - **C60** MUST NOT write a comment about the task, the conversation, the author, or the tool
 - **C46** MUST NOT let plaintext key material transit an unzeroized buffer

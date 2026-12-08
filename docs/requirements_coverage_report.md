@@ -16,10 +16,10 @@ This report maps every requirement from [requirements.md](requirements.md) to im
   * 9 Partial
   * 1 Not started
 * 168 LLRs
-  * 125 Done
+  * 126 Done
   * 2 Implemented, not yet traced to a test
   * 6 Withdrawn
-  * 35 Not implemented
+  * 34 Not implemented
 * Gaps and implementation status detailed in [§4](#4-gaps)
 
 ## 2. Requirements Traceability Matrix
@@ -349,8 +349,8 @@ Implementing crates: `bpa`, `bpa-server`. [bpa coverage report](../bpa/docs/test
 | **6.1.10** | Equal Cost Multi-Path (ECMP) for same-priority CLAs | Done | bpa coverage report |
 | **6.1.17** | No route means wait, not drop | Done | `tests/pipeline.rs::forward_failure_park_recheck_redispatches`, `a_keyed_local_destination_waits_for_its_key_route`; storage harness META-06, META-14 |
 | **6.1.18** | Routing agent API, in-process and gRPC | Done | `proto` `rte_cli_01..03`; [tvr coverage](../tvr/docs/test_coverage_report.md) |
-| **6.1.19** | Static routes reloaded on file change | Done | `bpa-server/tests/test_static_routes.sh` TEST 2, TEST 4 |
-| **6.1.20** | Malformed routes file keeps existing routes | Not implemented | — |
+| **6.1.19** | Static routes reloaded on file change | Done | `bpa-server/tests/test_static_routes.sh` TEST 2, TEST 6 |
+| **6.1.20** | Malformed routes file keeps existing routes | Done | `bpa-server/src/static_routes/agent.rs::a_reload_that_fails_to_parse_keeps_the_routes`; `bpa-server/tests/test_static_routes.sh` TEST 4 |
 | **6.1.21** | Multiple routing tables | Not implemented | — |
 
 ### Local Disk Storage (7.1)
@@ -385,7 +385,7 @@ Implementing crates: `bpa`, storage backends, [storage harness](../tests/storage
 | **7.3.5** | Waiting limited by storage, not memory | Done | `bpa/src/storage/channel.rs::test_hysteresis_recovery`; storage harness META-06 |
 | **7.3.6** | In-memory backend capacity and eviction | Done | `bpa/src/storage/bundle_mem.rs::test_eviction_policy_lru`, `test_min_bundles_protection`; `metadata_mem.rs::expired_tombstone_evicted_before_live` |
 | **7.3.7** | BPA-level capacity and eviction order for any backend | Not implemented | — |
-| **7.3.8** | No partial bundle treated as complete after a crash | Not implemented | `localdisk-storage`: `test_atomic_save_no_tmp_residue`, `test_failed_atomic_save_leaves_nothing_behind`; not yet for every backend |
+| **7.3.8** | No partial bundle treated as complete after a crash | Not implemented | `localdisk-storage`: `an_fsynced_save_leaves_only_the_bundle_file`, `failed_atomic_save_leaves_nothing_behind`; not yet for every backend |
 | **7.3.9** | Automatic recovery after an unclean shutdown | Not implemented | — |
 | **7.3.10** | Recovery reporting and check-only mode | Not implemented | — |
 
